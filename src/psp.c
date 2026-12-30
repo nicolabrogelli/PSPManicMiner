@@ -30,8 +30,10 @@ PSP_HEAP_SIZE_KB(1024);
 typedef struct { float u, v; float x, y, z; } Vertex;
 
 static u32 __attribute__((aligned(16))) list[1024];
-static u16 __attribute__((aligned(16))) texture[512 * 384]; // ogni punto e' raddoppiato: ingrandito resta nitido
+static u8 __attribute__((aligned(64))) texture[256 * 384]; // 512x384, 4 bit per punto: ognuno e' raddoppiato, cosi' ingrandito resta nitido
+static u32 __attribute__((aligned(64))) clut[16]; // colori, poi gli stessi brillanti
 static bool sharp;
+static u8 flash;              // interrupt trascorsi: da' il ritmo al lampeggio
 static u32 due;               // quando tocca al prossimo interrupt, in microsecondi
 static volatile bool leaving;
 
@@ -42,12 +44,16 @@ static s16 __attribute__((aligned(64))) blocks[2][BLOCK * 2];
 
 #ifdef PROVA // "make PROVA=1500": 1500 interrupt con comandi simulati, poi scrive prova.txt ed esce
 #include <stdio.h>
-static u32 frames, worst, busy, gaps;
+#ifndef LENTO
+#define LENTO 0              // microsecondi in piu' per ogni immagine: simula una grafica lenta
+#endif
+static u32 frames, worst, busy, gaps, drawn, started;
 static void report(void) {
 	FILE *f = fopen("prova.txt", "w");
 	if (!f) return;
 	fprintf(f, "interrupt %u, caverna %u, punti %u, vite %u\n", (unsigned)frames, g.number, (unsigned)g.score, g.lives);
 	fprintf(f, "lavoro medio %u us, massimo %u us su %u; vuoti nel suono %u\n", (unsigned)(busy / frames), (unsigned)worst, FRAME_US, (unsigned)gaps);
+	fprintf(f, "velocita' %.2f interrupt al secondo, immagini %u\n", (frames - 1) * 1e6 / (sceKernelGetSystemTimeLow() - started), (unsigned)drawn);
 	fclose(f);
 }
 
@@ -59,7 +65,7 @@ static void shoot(void) {
 	snprintf(name, sizeof(name), "quadro%04u.raw", (unsigned)frames);
 	FILE *f = fopen(name, "wb");
 	if (!f) return;
-	fwrite((const u8 *)sceGeEdramGetAddr() + 0x40000000 + (frames & 1 ? STRIDE * HEIGHT * 4 : 0), 4, STRIDE * HEIGHT, f);
+	fwrite((const u8 *)sceGeEdramGetAddr() + 0x40000000 + (drawn & 1 ? 0 : STRIDE * HEIGHT * 4), 4, STRIDE * HEIGHT, f);
 	fclose(f);
 }
 #endif
@@ -106,6 +112,14 @@ static void startThread(const char *name, SceKernelThreadEntry entry, int priori
 	if (thread >= 0) sceKernelStartThread(thread, 0, NULL);
 }
 
+/**
+ * @brief Colore dello Spectrum: bit 0 blu, 1 rosso, 2 verde.
+ */
+static u32 rgb(u8 color, bool bright) {
+	const u32 level = bright ? 0xFF : 0xD7;
+	return (color & 1 ? level << 16 : 0) | (color & 4 ? level << 8 : 0) | (color & 2 ? level : 0);
+}
+
 static void videoInit(void) {
 	sceGuInit();
 	sceGuStart(GU_DIRECT, list);
@@ -117,7 +131,11 @@ static void videoInit(void) {
 	sceGuEnable(GU_SCISSOR_TEST);
 	sceGuDisable(GU_DEPTH_TEST);
 	sceGuEnable(GU_TEXTURE_2D);
-	sceGuTexMode(GU_PSM_5650, 0, 0, GU_FALSE);
+	for (u8 i = 0; i < 16; i++) clut[i] = rgb(i & 7, i & 8);
+	sceKernelDcacheWritebackRange(clut, sizeof(clut));
+	sceGuClutMode(GU_PSM_8888, 0, 15, 0);
+	sceGuClutLoad(sizeof(clut) / 32, clut);
+	sceGuTexMode(GU_PSM_T4, 0, 0, GU_FALSE);
 	sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
 	sceGuTexWrap(GU_CLAMP, GU_CLAMP);
 	sceGuFinish();
@@ -127,38 +145,23 @@ static void videoInit(void) {
 }
 
 /**
- * @brief Colore dello Spectrum: bit 0 blu, 1 rosso, 2 verde.
- */
-static u32 rgb(u8 color, bool bright) {
-	const u32 level = bright ? 0xFF : 0xD7;
-	return (color & 1 ? level << 16 : 0) | (color & 4 ? level << 8 : 0) | (color & 2 ? level : 0);
-}
-
-/**
  * @brief Trasforma la memoria video in una texture 512x384.
  */
 static void convert(void) {
-	static u16 palette[16];
-	static u8 flash;
-	flash++;
-	if (!palette[7]) for (u8 i = 0; i < 16; i++) {
-		const u32 c = rgb(i & 7, i & 8);
-		palette[i] = (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31);
-	}
 	for (u16 y = 0; y < 192; y++) {
 		const u8 *pixels = shown + screenAddress(0, y), *colors = shown + PIXELS + (y >> 3) * COLS;
-		u32 *out = (u32 *)(texture + y * 1024);
+		u8 *line = texture + y * 512, *out = line;
 		for (u8 col = 0; col < COLS; col++) {
 			const u8 attr = colors[col], light = attr >> 3 & 8;
-			u32 ink = palette[(attr & 7) | light] * 0x10001u, paper = palette[(attr >> 3 & 7) | light] * 0x10001u;
+			u8 ink = ((attr & 7) | light) * 0x11, paper = ((attr >> 3 & 7) | light) * 0x11; // due punti uguali in un byte
 			if (attr & 0x80 && flash & 16) {
-				const u32 swap = ink;
+				const u8 swap = ink;
 				ink = paper;
 				paper = swap;
 			}
 			for (u8 mask = 0x80; mask; mask >>= 1) *out++ = pixels[col] & mask ? ink : paper;
 		}
-		memcpy(texture + y * 1024 + 512, texture + y * 1024, 1024);
+		memcpy(line + 256, line, 256);
 	}
 	sceKernelDcacheWritebackRange(texture, sizeof(texture));
 }
@@ -178,6 +181,10 @@ static void draw(void) {
 	sceGuDrawArray(GU_SPRITES, GU_TEXTURE_32BITF | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 2, NULL, v);
 	sceGuFinish();
 	sceGuSync(0, 0);
+#ifdef PROVA
+	drawn++;
+	if (LENTO) sceKernelDelayThread(LENTO);
+#endif
 }
 
 static void play(const u16 *sound) {
@@ -188,29 +195,38 @@ static void play(const u16 *sound) {
 
 /**
  * @brief Un cinquantesimo di secondo: mostra l'immagine e ne attende la fine.
+ *
+ * La velocita' del gioco dipende solo dall'orologio: chi e' in ritardo salta l'immagine e recupera.
  */
 void platformFrame(const u16 sound[FRAME_SOUND]) {
 	if (leaving) sceKernelExitGame();
 	play(sound);
-	draw();
+	flash++;
+	const s32 late = sceKernelGetSystemTimeLow() - due;
+	const bool visible = late < 0;
+	if (late > 1000000) due += late; // dopo una pausa (standby) non si rincorre il tempo
+	if (visible) draw();
 #ifdef PROVA
 	static u32 begun;
 	const u32 work = sceKernelGetSystemTimeLow() - begun; // il gioco, piu' il disegno
-	if (begun) {
+	if (!begun) started = sceKernelGetSystemTimeLow();
+	else {
 		busy += work;
 		if (work > worst) worst = work;
 	}
-	if (frames % 50 == 10) shoot();
+	if (visible && !LENTO && frames % 50 == 10) shoot();
 	if (++frames == PROVA) {
 		report();
 		sceKernelExitGame();
 	}
 #endif
-	const s32 left = due - sceKernelGetSystemTimeLow();
-	if (left > 0) sceKernelDelayThread(left);
-	due = left < -FRAME_US * 5 ? sceKernelGetSystemTimeLow() + FRAME_US : due + FRAME_US; // dopo una pausa (standby) non si rincorre il tempo
-	sceDisplayWaitVblankStart();
-	sceGuSwapBuffers();
+	if (visible) {
+		const s32 left = due - sceKernelGetSystemTimeLow();
+		if (left > 0) sceKernelDelayThread(left);
+		sceDisplayWaitVblankStart();
+		sceGuSwapBuffers();
+	}
+	due += FRAME_US;
 	static bool held;
 	SceCtrlData pad;
 	sceCtrlPeekBufferPositive(&pad, 1);

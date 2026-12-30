@@ -5,12 +5,12 @@ OUT    := out/PSP/GAME/MANICMINER
 
 # Prova automatica: make PROVA=1500 compila build/prova/out/EBOOT.PBP, che gioca da solo per 1500 interrupt (vedi src/psp.c)
 ifdef PROVA
-BUILD := build/prova
+BUILD := build/prova$(LENTO)
 OUT   := $(BUILD)/out
 endif
 
 OBJS   := $(FILES:%=$(BUILD)/%.o)
-CFLAGS := -O2 -G0 -g -Wall -Wextra -std=gnu23 $(if $(PROVA),-DPROVA=$(PROVA))
+CFLAGS := -O2 -G0 -g -Wall -Wextra -std=gnu23 $(if $(PROVA),-DPROVA=$(PROVA)) $(if $(LENTO),-DLENTO=$(LENTO))
 LIBS   := -lpspgu -lpspaudio -lpsppower
 
 BUILD_PRX       := 1

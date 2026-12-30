@@ -43,6 +43,7 @@ Il salto diretto a una caverna (W, numero, ENTER) non c'è: manca la tastiera.
 confrontando a ogni giro schermo, variabili, guardiani e punteggio. Dura una decina di secondi.
 Questa prova e `tools/dati.py` leggono l'originale da `../../asm/ZXSPECTRUM-MANIC`; per compilare il gioco non serve.
 `build.bat PROVA=1500` compila `build/prova/out/EBOOT.PBP`, che gioca da solo e scrive `prova.txt`.
+Con `LENTO=17000` ogni immagine costa 17 ms in più: la velocità scritta in `prova.txt` deve restare circa 50.
 
 ## Particolarità dell'originale conservate
 - Quando un pavimento finisce di sgretolarsi, il colore di sfondo va sempre alla cella di riga 3 e colonna 19:
